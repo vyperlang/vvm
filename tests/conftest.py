@@ -66,7 +66,6 @@ def vyper_version(request):
 
 @pytest.fixture
 def latest_version():
-    global VERSIONS
     return VERSIONS[0]
 
 
