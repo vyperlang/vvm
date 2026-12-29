@@ -1,4 +1,3 @@
-import json
 from typing import Dict, Optional
 from urllib.parse import quote
 
@@ -24,9 +23,7 @@ class FakeResponse:
         self._payload = payload
         self.content = content
         self.headers = headers or {}
-        if isinstance(payload, (dict, list)):
-            self.text = json.dumps(payload)
-        elif isinstance(payload, str):
+        if isinstance(payload, str):
             self.text = payload
         else:
             self.text = content.decode("utf-8", "replace") if content else ""
@@ -34,7 +31,7 @@ class FakeResponse:
     def json(self) -> object:
         if isinstance(self._payload, (dict, list)):
             return self._payload
-        return json.loads(self.text)
+        raise ValueError("response is not JSON")
 
 
 def _os_asset(version: str, commit: Optional[str] = ASSET_HASH) -> str:
@@ -45,17 +42,79 @@ def _os_asset(version: str, commit: Optional[str] = ASSET_HASH) -> str:
     return f"vyper.{version}.{suffix}"
 
 
-def _html_listing(*names: str) -> str:
-    links = "\n".join(f'<a href="{name}">{name}</a>' for name in names)
+def _other_os_asset(version: str) -> str:
+    os_name = install._get_os_name()
+    other = "darwin" if os_name != "darwin" else "linux"
+    return f"vyper.{version}+commit.{ASSET_HASH}.{other}"
+
+
+def _html_links(*hrefs: str) -> str:
+    links = "\n".join(f'<a href="{href}">{href}</a>' for href in hrefs)
     return f"<html><body>{links}</body></html>"
+
+
+def _nexus_index(*hrefs: str) -> str:
+    rows = "\n".join(f'<tr><td><a href="{href}">{href}</a></td></tr>' for href in hrefs)
+    return (
+        "<!DOCTYPE html><html><head><title>vyper - Sonatype Nexus Repository</title></head>"
+        f"<body><h1>vyper</h1><table>{rows}</table></body></html>"
+    )
+
+
+def _artifactory_index(*hrefs: str) -> str:
+    links = "\n".join(f'<a href="{href}">{href.rstrip("/").split("/")[-1]}/</a>' for href in hrefs)
+    return (
+        "<html><head><title>vyper-generic</title></head>"
+        f"<body><h2>vyper-generic</h2><pre>{links}</pre></body></html>"
+    )
+
+
+def _nginx_index(*hrefs: str) -> str:
+    links = "\n".join(f'<a href="{href}">{href}</a>' for href in hrefs)
+    return (
+        "<html><head><title>Index of /vyper/</title></head>"
+        f"<body><h1>Index of /vyper/</h1><hr><pre>{links}</pre><hr></body></html>"
+    )
+
+
+def _apache_index(*hrefs: str) -> str:
+    rows = "\n".join(f'<tr><td><a href="{href}">{href}</a></td></tr>' for href in hrefs)
+    return (
+        "<html><head><title>Index of /vyper</title></head><body>"
+        "<h1>Index of /vyper</h1><table>"
+        '<tr><th><a href="?C=N;O=D">Name</a></th></tr>'
+        f"{rows}</table></body></html>"
+    )
 
 
 @pytest.fixture(autouse=True)
 def reset_install_cache(monkeypatch):
     monkeypatch.setattr(install, "_installable_vyper_versions", {})
-    monkeypatch.delenv(install.VVM_BASE_URL_VARIABLE, raising=False)
+    monkeypatch.delenv(install.VVM_ARTIFACT_BASE_URL_VARIABLE, raising=False)
     yield
     install._installable_vyper_versions = {}
+
+
+def _mirror_get_factory(listings, downloads, requested):
+    def fake_get(url, headers=None, stream=False):
+        requested.append((url, headers))
+        if url in listings:
+            payload = listings[url]
+            if isinstance(payload, int):
+                return FakeResponse(status_code=payload, payload="")
+            return FakeResponse(payload=payload)
+        if url in downloads:
+            return FakeResponse(content=downloads[url])
+        raise AssertionError(f"unexpected URL {url}")
+
+    return fake_get
+
+
+def _binary_path(tmp_path, version: str):
+    binary = tmp_path.joinpath(f"vyper-{version}")
+    if install._get_os_name() == "windows":
+        binary = binary.with_name(f"{binary.name}.exe")
+    return binary
 
 
 def test_join_url_strips_trailing_slash_and_encodes_asset_name():
@@ -73,12 +132,44 @@ def test_release_tag_matches_official_github_tags():
     assert install._release_tag_for_version(Version("0.1.0-beta.17")) == "v0.1.0-beta.17"
 
 
-def test_resolve_base_url_prefers_argument_over_env(monkeypatch):
-    monkeypatch.setenv(install.VVM_BASE_URL_VARIABLE, "https://env.example/vyper/")
-    assert install._resolve_base_url("https://arg.example/vyper/") == "https://arg.example/vyper"
-    assert install._resolve_base_url(None) == "https://env.example/vyper"
-    monkeypatch.delenv(install.VVM_BASE_URL_VARIABLE)
-    assert install._resolve_base_url(None) is None
+def test_resolve_artifact_base_url_prefers_argument_over_env(monkeypatch):
+    monkeypatch.setenv(install.VVM_ARTIFACT_BASE_URL_VARIABLE, "https://env.example/vyper/")
+    assert (
+        install._resolve_artifact_base_url("https://arg.example/vyper/")
+        == "https://arg.example/vyper"
+    )
+    assert install._resolve_artifact_base_url(None) == "https://env.example/vyper"
+    monkeypatch.delenv(install.VVM_ARTIFACT_BASE_URL_VARIABLE)
+    assert install._resolve_artifact_base_url(None) is None
+
+
+@pytest.mark.parametrize(
+    "href,expected",
+    [
+        ("v0.4.0/", "v0.4.0"),
+        ("v0.4.0", "v0.4.0"),
+        ("/repository/vyper/v0.4.0/", "v0.4.0"),
+        ("https://nexus.example/repository/vyper/v0.4.0/", "v0.4.0"),
+        ("vyper.0.4.0%2Bcommit.e9db8d9f.linux", "vyper.0.4.0+commit.e9db8d9f.linux"),
+        ("../", None),
+        ("..", None),
+        ("Parent Directory", None),
+        ("?C=N;O=D", None),
+        ("#top", None),
+    ],
+)
+def test_index_entry_name_handles_relative_absolute_and_parent_hrefs(href, expected):
+    assert install._index_entry_name(href) == expected
+
+
+def test_extract_html_index_ignores_parent_and_non_matching_entries():
+    html = _apache_index("../", "Parent Directory", "v0.4.0/", "README.txt", "?C=N;O=D")
+    names = install._extract_html_index_names(html)
+    assert "v0.4.0" in names
+    assert "README.txt" in names
+    assert ".." not in names
+    assert "Parent Directory" not in names
+    assert install._listed_version_entries(names) == ["v0.4.0"]
 
 
 def test_default_install_still_uses_github_releases(monkeypatch, tmp_path):
@@ -112,33 +203,58 @@ def test_default_install_still_uses_github_releases(monkeypatch, tmp_path):
     assert version == Version("0.4.0")
     assert install.GITHUB_RELEASES in requested
     assert download_url in requested
-    binary = tmp_path.joinpath("vyper-0.4.0")
-    if install._get_os_name() == "windows":
-        binary = binary.with_name(f"{binary.name}.exe")
-    assert binary.read_bytes() == b"github-binary"
+    assert _binary_path(tmp_path, "0.4.0").read_bytes() == b"github-binary"
 
 
-def _mirror_get_factory(listings, downloads, requested):
-    def fake_get(url, headers=None, stream=False):
-        requested.append((url, headers))
-        if url in listings:
-            payload = listings[url]
-            if isinstance(payload, int):
-                return FakeResponse(status_code=payload, payload="")
-            return FakeResponse(payload=payload)
-        if url in downloads:
-            return FakeResponse(content=downloads[url])
-        raise AssertionError(f"unexpected URL {url}")
-
-    return fake_get
-
-
-def test_mirror_download_uses_listed_asset_name(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "index_factory,base_hrefs,asset_hrefs",
+    [
+        (
+            _nexus_index,
+            ("../", "v0.4.0/", "v0.3.10/", "README.txt"),
+            None,
+        ),
+        (
+            _artifactory_index,
+            (
+                "../",
+                "/artifactory/vyper-generic/v0.4.0/",
+                "https://artifactory.example/artifactory/vyper-generic/v0.3.10/",
+            ),
+            None,
+        ),
+        (
+            _nginx_index,
+            ("../", "v0.4.0/", "notes.txt"),
+            None,
+        ),
+        (
+            _apache_index,
+            ("/vyper/", "v0.4.0/", "checksums.txt"),
+            None,
+        ),
+    ],
+)
+def test_mirror_download_from_html_index_styles(
+    monkeypatch, tmp_path, index_factory, base_hrefs, asset_hrefs
+):
     asset = _os_asset("0.4.0")
     download_url = install._join_url(BASE_URL, "v0.4.0", asset)
+    if asset_hrefs is None:
+        if index_factory is _artifactory_index:
+            asset_hrefs = (
+                "../",
+                f"/artifactory/vyper-generic/v0.4.0/{quote(asset, safe='')}",
+                _other_os_asset("0.4.0"),
+            )
+        elif index_factory is _apache_index:
+            asset_hrefs = ("/vyper/v0.4.0/", quote(asset, safe=""), "SHA256SUMS")
+        else:
+            asset_hrefs = ("../", quote(asset, safe=""), _other_os_asset("0.4.0"))
+
     listings = {
-        f"{BASE_URL}/": _html_listing("v0.4.0", "v0.3.10"),
-        f"{BASE_URL}/v0.4.0/": _html_listing(asset, _os_asset("0.4.0").replace("linux", "darwin")),
+        f"{BASE_URL}/": index_factory(*base_hrefs),
+        f"{BASE_URL}/v0.4.0/": index_factory(*asset_hrefs),
     }
     requested = []
     monkeypatch.setattr(
@@ -151,29 +267,25 @@ def test_mirror_download_uses_listed_asset_name(monkeypatch, tmp_path):
         "0.4.0",
         vvm_binary_path=tmp_path,
         validate=False,
-        base_url=f"{BASE_URL}/",
+        artifact_base_url=f"{BASE_URL}/",
         headers={"Authorization": "Bearer corp"},
     )
 
     assert version == Version("0.4.0")
     urls = [url for url, _headers in requested]
     assert download_url in urls
-    assert all(install.GITHUB_RELEASES not in url for url in urls)
     assert all("api.github.com" not in url for url in urls)
     assert requested[-1][1] == {"Authorization": "Bearer corp"}
-    binary = tmp_path.joinpath("vyper-0.4.0")
-    if install._get_os_name() == "windows":
-        binary = binary.with_name(f"{binary.name}.exe")
-    assert binary.read_bytes() == b"mirror-binary"
+    assert _binary_path(tmp_path, "0.4.0").read_bytes() == b"mirror-binary"
 
 
 def test_mirror_download_from_environment_variable(monkeypatch, tmp_path):
-    monkeypatch.setenv(install.VVM_BASE_URL_VARIABLE, f"{BASE_URL}/")
+    monkeypatch.setenv(install.VVM_ARTIFACT_BASE_URL_VARIABLE, f"{BASE_URL}/")
     asset = _os_asset("0.3.1", commit=None)
     download_url = install._join_url(BASE_URL, "v0.3.1", asset)
     listings = {
         f"{BASE_URL}/": 404,
-        f"{BASE_URL}/v0.3.1/": json.dumps([asset]),
+        f"{BASE_URL}/v0.3.1/": _nginx_index("../", asset),
     }
     requested = []
     monkeypatch.setattr(
@@ -194,7 +306,7 @@ def test_mirror_beta_tag_folder_when_base_listing_unavailable(monkeypatch, tmp_p
     download_url = install._join_url(BASE_URL, "v0.1.0-beta.16", asset)
     listings = {
         f"{BASE_URL}/": 404,
-        f"{BASE_URL}/v0.1.0-beta.16/": _html_listing(asset),
+        f"{BASE_URL}/v0.1.0-beta.16/": _html_links(asset),
     }
     requested = []
     monkeypatch.setattr(
@@ -207,7 +319,7 @@ def test_mirror_beta_tag_folder_when_base_listing_unavailable(monkeypatch, tmp_p
         "0.1.0b16",
         vvm_binary_path=tmp_path,
         validate=False,
-        base_url=BASE_URL,
+        artifact_base_url=BASE_URL,
     )
 
     urls = [url for url, _headers in requested]
@@ -216,27 +328,45 @@ def test_mirror_beta_tag_folder_when_base_listing_unavailable(monkeypatch, tmp_p
     assert f"{BASE_URL}/v0.1.0b16/" not in urls
 
 
-def test_get_installable_versions_from_mirror(monkeypatch):
-    linux_040 = _os_asset("0.4.0")
-    linux_0310 = _os_asset("0.3.10", commit="91361694")
+def test_get_installable_versions_from_html_index(monkeypatch):
+    asset_040 = _os_asset("0.4.0")
+    asset_0310 = _os_asset("0.3.10", commit="91361694")
     listings = {
-        f"{BASE_URL}/": {
-            "children": [{"uri": "/v0.4.0", "folder": True}, {"uri": "/v0.3.10", "folder": True}]
-        },
-        f"{BASE_URL}/v0.4.0/": [linux_040],
-        f"{BASE_URL}/v0.3.10/": [linux_0310],
+        f"{BASE_URL}/": _nexus_index("../", "v0.4.0/", "v0.3.10/", "README.txt"),
+        f"{BASE_URL}/v0.4.0/": _nexus_index("../", asset_040, _other_os_asset("0.4.0")),
+        f"{BASE_URL}/v0.3.10/": _nexus_index("../", asset_0310),
     }
     requested = []
     monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
 
-    versions = install.get_installable_vyper_versions(base_url=BASE_URL)
+    versions = install.get_installable_vyper_versions(artifact_base_url=BASE_URL)
 
     assert versions == [Version("0.4.0"), Version("0.3.10")]
     urls = [url for url, _headers in requested]
     assert all("api.github.com" not in url for url in urls)
 
 
-def test_mirror_listing_failure_explains_commit_hash(monkeypatch, tmp_path):
+def test_base_listing_http_failure_explains_html_index(monkeypatch):
+    listings = {f"{BASE_URL}/": 404}
+    requested = []
+    monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
+
+    with pytest.raises(ConnectionError, match="browsable HTML directory index") as excinfo:
+        install.get_installable_vyper_versions(artifact_base_url=BASE_URL)
+    assert "exact version can still be installed" in str(excinfo.value)
+
+
+def test_base_listing_without_version_folders_explains_html_index(monkeypatch):
+    listings = {f"{BASE_URL}/": _nginx_index("../", "README.txt", "notes.txt")}
+    requested = []
+    monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
+
+    with pytest.raises(ConnectionError, match="browsable HTML directory index") as excinfo:
+        install.get_installable_vyper_versions(artifact_base_url=BASE_URL)
+    assert "exact version can still be installed" in str(excinfo.value)
+
+
+def test_version_folder_listing_failure_explains_html_index(monkeypatch, tmp_path):
     listings = {
         f"{BASE_URL}/": 404,
         f"{BASE_URL}/v0.4.0/": 403,
@@ -244,17 +374,39 @@ def test_mirror_listing_failure_explains_commit_hash(monkeypatch, tmp_path):
     requested = []
     monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
 
-    with pytest.raises(VyperInstallationError, match="commit hash"):
-        install.install_vyper("0.4.0", vvm_binary_path=tmp_path, validate=False, base_url=BASE_URL)
+    with pytest.raises(VyperInstallationError, match="browsable HTML directory index"):
+        install.install_vyper(
+            "0.4.0",
+            vvm_binary_path=tmp_path,
+            validate=False,
+            artifact_base_url=BASE_URL,
+        )
 
 
-def test_argument_base_url_overrides_environment(monkeypatch, tmp_path):
-    monkeypatch.setenv(install.VVM_BASE_URL_VARIABLE, "https://env.example/vyper")
+def test_version_folder_without_assets_explains_html_index(monkeypatch, tmp_path):
+    listings = {
+        f"{BASE_URL}/": _html_links("v0.4.0/"),
+        f"{BASE_URL}/v0.4.0/": _html_links("../", "README.txt"),
+    }
+    requested = []
+    monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
+
+    with pytest.raises(VyperInstallationError, match="browsable HTML directory index"):
+        install.install_vyper(
+            "0.4.0",
+            vvm_binary_path=tmp_path,
+            validate=False,
+            artifact_base_url=BASE_URL,
+        )
+
+
+def test_argument_artifact_base_url_overrides_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv(install.VVM_ARTIFACT_BASE_URL_VARIABLE, "https://env.example/vyper")
     asset = _os_asset("0.4.0")
     download_url = install._join_url(BASE_URL, "v0.4.0", asset)
     listings = {
-        f"{BASE_URL}/": _html_listing("v0.4.0"),
-        f"{BASE_URL}/v0.4.0/": _html_listing(asset),
+        f"{BASE_URL}/": _html_links("v0.4.0/"),
+        f"{BASE_URL}/v0.4.0/": _html_links(asset),
     }
     requested = []
     monkeypatch.setattr(
@@ -267,7 +419,7 @@ def test_argument_base_url_overrides_environment(monkeypatch, tmp_path):
         "0.4.0",
         vvm_binary_path=tmp_path,
         validate=False,
-        base_url=BASE_URL,
+        artifact_base_url=BASE_URL,
     )
 
     urls = [url for url, _headers in requested]

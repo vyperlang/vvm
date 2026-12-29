@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import re
@@ -7,8 +6,8 @@ import sys
 import warnings
 from base64 import b64encode
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-from urllib.parse import quote, unquote
+from typing import Dict, List, Optional, Union
+from urllib.parse import quote, unquote, urlparse
 
 from packaging.version import InvalidVersion, Version
 
@@ -48,11 +47,13 @@ GITHUB_RELEASES = "https://api.github.com/repos/vyperlang/vyper/releases?per_pag
 LOGGER = logging.getLogger("vvm")
 
 VVM_BINARY_PATH_VARIABLE = "VVM_BINARY_PATH"
-VVM_BASE_URL_VARIABLE = "VVM_BASE_URL"
+VVM_ARTIFACT_BASE_URL_VARIABLE = "VVM_ARTIFACT_BASE_URL"
 
-_LISTING_HREF_RE = re.compile(r"""(?:href|src)=["']([^"']+)["']""", re.IGNORECASE)
-_VYPER_ASSET_RE = re.compile(r"vyper\.[^\s\"'<>]+")
-_VERSION_TAG_RE = re.compile(r"\bv?\d[0-9A-Za-z.\-]*")
+_INDEX_HREF_RE = re.compile(
+    r"""<a\s[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_IGNORED_INDEX_NAMES = {".", "..", "parent directory"}
 
 _default_vyper_binary = None
 _installable_vyper_versions: Dict[Optional[str], List[Version]] = {}
@@ -183,18 +184,18 @@ def _get_releases(headers: Optional[Dict]) -> Dict:
     return data.json()
 
 
-def _resolve_base_url(base_url: Optional[str] = None) -> Optional[str]:
-    candidate = base_url or os.getenv(VVM_BASE_URL_VARIABLE)
+def _resolve_artifact_base_url(artifact_base_url: Optional[str] = None) -> Optional[str]:
+    candidate = artifact_base_url or os.getenv(VVM_ARTIFACT_BASE_URL_VARIABLE)
     if not candidate:
         return None
     return candidate.rstrip("/")
 
 
-def _join_url(base_url: str, *parts: str) -> str:
+def _join_url(artifact_base_url: str, *parts: str) -> str:
     encoded = "/".join(quote(part.strip("/"), safe="") for part in parts if part)
     if not encoded:
-        return base_url.rstrip("/")
-    return f"{base_url.rstrip('/')}/{encoded}"
+        return artifact_base_url.rstrip("/")
+    return f"{artifact_base_url.rstrip('/')}/{encoded}"
 
 
 def _release_tag_for_version(version: Version) -> str:
@@ -209,48 +210,40 @@ def _release_tag_for_version(version: Version) -> str:
     return f"v{version}"
 
 
-def _add_listing_name(names: List[str], value: str) -> None:
-    name = unquote(value).split("?", 1)[0].rstrip("/").split("/")[-1]
-    if name and name not in (".", "..") and name not in names:
-        names.append(name)
+def _index_entry_name(href: str) -> Optional[str]:
+    href = href.strip()
+    if not href or href.startswith(("#", "mailto:", "javascript:")):
+        return None
+
+    path = unquote(urlparse(href).path)
+    name = path.rstrip("/").split("/")[-1]
+    if not name or name.lower() in _IGNORED_INDEX_NAMES:
+        return None
+    return name
 
 
-def _walk_listing_payload(node: Any, names: List[str]) -> None:
-    if isinstance(node, str):
-        _add_listing_name(names, node)
-        return
-    if isinstance(node, dict):
-        for key in ("name", "uri", "path", "filename"):
-            value = node.get(key)
-            if isinstance(value, str):
-                _add_listing_name(names, value)
-        for value in node.values():
-            if isinstance(value, (dict, list)):
-                _walk_listing_payload(value, names)
-        return
-    if isinstance(node, list):
-        for item in node:
-            _walk_listing_payload(item, names)
-
-
-def _extract_listing_names(payload: str) -> List[str]:
+def _extract_html_index_names(payload: str) -> List[str]:
     names: List[str] = []
-    try:
-        data = json.loads(payload)
-    except ValueError:
-        data = None
-
-    if data is not None:
-        _walk_listing_payload(data, names)
-        return names
-
-    for match in _LISTING_HREF_RE.findall(payload):
-        _add_listing_name(names, match)
-    for match in _VYPER_ASSET_RE.findall(payload):
-        _add_listing_name(names, match)
-    for match in _VERSION_TAG_RE.findall(payload):
-        _add_listing_name(names, match)
+    for match in _INDEX_HREF_RE.findall(payload):
+        href = next((part for part in match if part), "")
+        name = _index_entry_name(href)
+        if name and name not in names:
+            names.append(name)
     return names
+
+
+def _html_index_error(listing_url: str, detail: str, exact_version_hint: bool = False) -> str:
+    message = (
+        f"{detail} from {listing_url}. The mirror must expose a browsable HTML" " directory index"
+    )
+    if exact_version_hint:
+        message += (
+            " of version-tag folders. An exact version can still be installed if"
+            " that version folder is listable"
+        )
+    else:
+        message += " of each version-tag folder"
+    return f"{message}."
 
 
 def _list_mirror_directory(url: str, headers: Dict) -> List[str]:
@@ -260,7 +253,7 @@ def _list_mirror_directory(url: str, headers: Dict) -> List[str]:
         raise ConnectionError(
             f"Status {response.status_code} when listing Vyper artifacts from {listing_url}"
         )
-    return _extract_listing_names(response.text)
+    return _extract_html_index_names(response.text)
 
 
 def _mirror_asset_name(names: List[str]) -> Optional[str]:
@@ -275,14 +268,27 @@ def _parse_listed_version(entry: str) -> Optional[Version]:
         return None
 
 
-def _get_mirror_installable_versions(base_url: str, headers: Dict) -> List[Version]:
+def _listed_version_entries(entries: List[str]) -> List[str]:
+    return [entry for entry in entries if _parse_listed_version(entry) is not None]
+
+
+def _get_mirror_installable_versions(artifact_base_url: str, headers: Dict) -> List[Version]:
+    listing_url = f"{artifact_base_url}/"
     try:
-        entries = _list_mirror_directory(base_url, headers)
+        entries = _listed_version_entries(_list_mirror_directory(artifact_base_url, headers))
     except ConnectionError as exc:
         raise ConnectionError(
-            f"{exc}. When a mirror is configured, listing installable versions requires"
-            " the mirror to expose a directory listing of version-tag folders."
+            _html_index_error(listing_url, str(exc), exact_version_hint=True)
         ) from exc
+
+    if not entries:
+        raise ConnectionError(
+            _html_index_error(
+                listing_url,
+                "No Vyper version-tag folders were found",
+                exact_version_hint=True,
+            )
+        )
 
     version_list = []
     for entry in entries:
@@ -290,18 +296,27 @@ def _get_mirror_installable_versions(base_url: str, headers: Dict) -> List[Versi
         if version is None:
             continue
         try:
-            asset_names = _list_mirror_directory(_join_url(base_url, entry), headers)
+            asset_names = _list_mirror_directory(_join_url(artifact_base_url, entry), headers)
         except ConnectionError:
             continue
         if _mirror_asset_name(asset_names):
             version_list.append(version)
 
+    if not version_list:
+        raise ConnectionError(
+            _html_index_error(
+                listing_url,
+                "No installable Vyper versions were found",
+                exact_version_hint=True,
+            )
+        )
+
     return sorted(version_list, reverse=True)
 
 
-def _resolve_mirror_tag(base_url: str, version: Version, headers: Dict) -> str:
+def _resolve_mirror_tag(artifact_base_url: str, version: Version, headers: Dict) -> str:
     try:
-        entries = _list_mirror_directory(base_url, headers)
+        entries = _list_mirror_directory(artifact_base_url, headers)
     except ConnectionError:
         return _release_tag_for_version(version)
 
@@ -312,7 +327,9 @@ def _resolve_mirror_tag(base_url: str, version: Version, headers: Dict) -> str:
     return _release_tag_for_version(version)
 
 
-def get_installable_vyper_versions(headers: Dict = None, base_url: str = None) -> List[Version]:
+def get_installable_vyper_versions(
+    headers: Dict = None, artifact_base_url: str = None
+) -> List[Version]:
     """
     Return a list of all `vyper` versions that can be installed by vvm.
 
@@ -324,17 +341,17 @@ def get_installable_vyper_versions(headers: Dict = None, base_url: str = None) -
     ---------
     headers : Dict, optional
         Headers to include in requests to GitHub or to a configured mirror.
-    base_url : str, optional
+    artifact_base_url : str, optional
         Base URL of an alternative artifact registry. When set, installable
         versions are discovered from that mirror instead of the GitHub API.
-        Falls back to the ``VVM_BASE_URL`` environment variable.
+        Falls back to the ``VVM_ARTIFACT_BASE_URL`` environment variable.
 
     Returns
     -------
     List
         List of Versions objects of installable `vyper` versions.
     """
-    resolved_base = _resolve_base_url(base_url)
+    resolved_base = _resolve_artifact_base_url(artifact_base_url)
     if resolved_base in _installable_vyper_versions:
         return _installable_vyper_versions[resolved_base]
 
@@ -384,7 +401,7 @@ def install_vyper(
     vvm_binary_path: Union[Path, str] = None,
     headers: Dict = None,
     validate: bool = True,
-    base_url: str = None,
+    artifact_base_url: str = None,
 ) -> Version:
     """
     Download and install a precompiled version of `vyper`.
@@ -403,11 +420,12 @@ def install_vyper(
         Useful for when debugging why a binary fails to run on your OS (may need
         additional setup) or if managing binaries without needing to run them
         (such as a mirror).
-    base_url : str, optional
+    artifact_base_url : str, optional
         Base URL of an alternative artifact registry. When set, the binary is
-        downloaded from ``<base_url>/<version tag>/<asset file name>`` instead
-        of GitHub releases. Falls back to the ``VVM_BASE_URL`` environment
-        variable. Trailing slashes are ignored.
+        downloaded from ``<artifact_base_url>/<version tag>/<asset file name>``
+        instead of GitHub releases. Falls back to the
+        ``VVM_ARTIFACT_BASE_URL`` environment variable. Trailing slashes are
+        ignored.
 
     Returns
     -------
@@ -415,11 +433,13 @@ def install_vyper(
         installed vyper version
     """
 
-    resolved_base = _resolve_base_url(base_url)
+    resolved_base = _resolve_artifact_base_url(artifact_base_url)
 
     if version == "latest":
         if resolved_base:
-            version = get_installable_vyper_versions(headers=headers, base_url=base_url)[0]
+            version = get_installable_vyper_versions(
+                headers=headers, artifact_base_url=artifact_base_url
+            )[0]
         else:
             version = get_installable_vyper_versions()[0]
     else:
@@ -437,14 +457,18 @@ def install_vyper(
         if resolved_base:
             headers = headers or {}
             tag = _resolve_mirror_tag(resolved_base, version, headers)
+            listing_url = f"{_join_url(resolved_base, tag)}/"
             try:
                 asset_names = _list_mirror_directory(_join_url(resolved_base, tag), headers)
             except ConnectionError as exc:
+                raise VyperInstallationError(_html_index_error(listing_url, str(exc))) from exc
+            if not any(name.startswith("vyper.") for name in asset_names):
                 raise VyperInstallationError(
-                    f"Unable to list Vyper artifacts for {tag} from {resolved_base}."
-                    " Release asset names include a commit hash, so the mirror must"
-                    " allow listing of each version-tag folder."
-                ) from exc
+                    _html_index_error(
+                        listing_url,
+                        f"No Vyper release assets were found for {tag}",
+                    )
+                )
             asset_name = _mirror_asset_name(asset_names)
             if not asset_name:
                 raise VyperInstallationError(f"Vyper binary not available for v{version}")

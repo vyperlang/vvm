@@ -47,27 +47,27 @@ install_vyper(version="0.4.0", validate=False)
 
 ## Alternative artifact registry
 
-By default, `vvm` discovers versions through the GitHub API and downloads binaries from GitHub releases. To use a corporate mirror instead, set a base URL. The only required configuration is that URL.
+By default, `vvm` discovers versions through the GitHub API and downloads binaries from GitHub releases. To use a corporate mirror instead, set an artifact base URL. The only required configuration is that URL.
 
-Under the base URL there must be one subfolder per official Vyper release tag, and each subfolder must contain the same asset file names as the matching GitHub release. A binary normally fetched for tag `v0.4.0` is then downloaded from:
+Under the artifact base URL there must be one subfolder per official Vyper release tag, and each subfolder must contain the same asset file names as the matching GitHub release. A binary normally fetched for tag `v0.4.0` is then downloaded from:
 
 ```text
-<base_url>/v0.4.0/<same asset file name>
+<artifact_base_url>/v0.4.0/<same asset file name>
 ```
 
-Trailing slashes on the base URL are ignored. Pass the URL as `base_url`, or set the `VVM_BASE_URL` environment variable. The function argument takes precedence over the environment variable.
+Trailing slashes on the artifact base URL are ignored. Pass the URL as `artifact_base_url`, or set the `VVM_ARTIFACT_BASE_URL` environment variable. The function argument takes precedence over the environment variable.
 
 ```python
 from vvm import install_vyper
 
-install_vyper(version="0.4.0", base_url="https://artifacts.example/vyper")
+install_vyper(version="0.4.0", artifact_base_url="https://artifacts.example/vyper")
 ```
 
 ```bash
-export VVM_BASE_URL="https://artifacts.example/vyper"
+export VVM_ARTIFACT_BASE_URL="https://artifacts.example/vyper"
 ```
 
-When a mirror is configured, `vvm` does not call the GitHub API. Vyper release asset names include a commit hash, so the mirror must allow directory listing of the base URL and of each version-tag folder. `vvm` uses those listings to discover installable versions and the exact asset file name. If the base URL cannot be listed, installing a specific version still works when the version-tag folder can be listed; listing installable versions and `install_vyper("latest")` require a listing of the base URL.
+When a mirror is configured, `vvm` does not call the GitHub API. Vyper release asset names include a commit hash, so the mirror must expose a browsable HTML directory index of the artifact base URL and of each version-tag folder. `vvm` reads links from Nexus raw repositories, Artifactory generic repositories, and nginx or Apache autoindex pages, including relative and absolute `href`s. If the base URL cannot be listed, installing a specific version still works when that version-tag folder is listable; listing installable versions and `install_vyper("latest")` require a browsable index of the base URL.
 
 ## Testing
 
