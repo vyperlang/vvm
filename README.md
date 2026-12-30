@@ -67,7 +67,7 @@ install_vyper(version="0.4.0", artifact_base_url="https://artifacts.example/vype
 export VVM_ARTIFACT_BASE_URL="https://artifacts.example/vyper"
 ```
 
-When a mirror is configured, `vvm` does not call the GitHub API. Vyper release asset names include a commit hash, so the mirror must expose a browsable HTML directory index of the artifact base URL and of each version-tag folder. `vvm` reads links from Nexus raw repositories, Artifactory generic repositories, and nginx or Apache autoindex pages, including relative and absolute `href`s. If the base URL cannot be listed, installing a specific version still works when that version-tag folder is listable; listing installable versions and `install_vyper("latest")` require a browsable index of the base URL.
+When a mirror is configured, `vvm` does not call the GitHub API. Vyper release asset names include a commit hash, so the mirror must expose a browsable HTML directory index of the artifact base URL and of each version-tag folder. `vvm` reads links from Nexus raw repositories, Artifactory generic repositories, and nginx or Apache autoindex pages, including relative and absolute `href`s. On Nexus 3, folder URLs under `/repository/<repo>/` often return 404; `vvm` then retries the matching `/service/rest/repository/browse/<repo>/` index and still downloads from the repository URL. If the base URL cannot be listed, installing a specific version still works when that version-tag folder is listable; listing installable versions and `install_vyper("latest")` require a browsable index of the base URL.
 
 ## Testing
 

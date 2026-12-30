@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import quote
 
@@ -9,6 +10,7 @@ from vvm.exceptions import VyperInstallationError
 
 BASE_URL = "https://artifacts.example/vyper"
 ASSET_HASH = "e9db8d9f"
+FIXTURES = Path(__file__).parent.joinpath("fixtures")
 
 
 class FakeResponse:
@@ -398,6 +400,181 @@ def test_version_folder_without_assets_explains_html_index(monkeypatch, tmp_path
             validate=False,
             artifact_base_url=BASE_URL,
         )
+
+
+def _fixture(name: str) -> str:
+    return FIXTURES.joinpath(name).read_text()
+
+
+@pytest.mark.parametrize(
+    "base_fixture,version_fixture",
+    [
+        ("artifactory_base.html", "artifactory_version.html"),
+        ("nexus2_base.html", "nexus2_version.html"),
+        ("nexus3_base.html", "nexus3_version.html"),
+    ],
+)
+def test_real_html_snapshots_list_versions_and_assets(base_fixture, version_fixture):
+    base_names = install._extract_html_index_names(_fixture(base_fixture))
+    version_names = install._extract_html_index_names(_fixture(version_fixture))
+
+    assert set(install._listed_version_entries(base_names)) >= {"v0.4.0", "v0.3.10"}
+    assert ".." not in base_names
+    assert install._mirror_asset_name(version_names) == _os_asset("0.4.0")
+    assert any(name.startswith("vyper.") for name in version_names)
+
+
+@pytest.mark.parametrize(
+    "base_fixture,version_fixture",
+    [
+        ("artifactory_base.html", "artifactory_version.html"),
+        ("nexus2_base.html", "nexus2_version.html"),
+        ("nexus3_base.html", "nexus3_version.html"),
+    ],
+)
+def test_mirror_download_from_real_html_snapshots(
+    monkeypatch, tmp_path, base_fixture, version_fixture
+):
+    asset = _os_asset("0.4.0")
+    download_url = install._join_url(BASE_URL, "v0.4.0", asset)
+    listings = {
+        f"{BASE_URL}/": _fixture(base_fixture),
+        f"{BASE_URL}/v0.4.0/": _fixture(version_fixture),
+        f"{BASE_URL}/v0.3.10/": _html_links("../", "README.txt"),
+        f"{BASE_URL}/v0.4.1/": _html_links("../", "README.txt"),
+    }
+    requested = []
+    monkeypatch.setattr(
+        install.SESSION,
+        "get",
+        _mirror_get_factory(listings, {download_url: b"snapshot-binary"}, requested),
+    )
+
+    install.install_vyper(
+        "0.4.0",
+        vvm_binary_path=tmp_path,
+        validate=False,
+        artifact_base_url=BASE_URL,
+    )
+
+    assert _binary_path(tmp_path, "0.4.0").read_bytes() == b"snapshot-binary"
+    urls = [url for url, _headers in requested]
+    assert download_url in urls
+
+
+@pytest.mark.parametrize(
+    "listing_url,expected",
+    [
+        (
+            "https://nexus.example/repository/vyper/",
+            "https://nexus.example/service/rest/repository/browse/vyper/",
+        ),
+        (
+            "https://nexus.example/repository/vyper/v0.4.0/",
+            "https://nexus.example/service/rest/repository/browse/vyper/v0.4.0/",
+        ),
+        (
+            "https://nexus.example/nexus/repository/vyper/v0.4.0/",
+            "https://nexus.example/nexus/service/rest/repository/browse/vyper/v0.4.0/",
+        ),
+        ("https://artifacts.example/vyper/v0.4.0/", None),
+    ],
+)
+def test_nexus3_browse_url_mapping(listing_url, expected):
+    assert install._nexus3_browse_url(listing_url) == expected
+
+
+def test_nexus3_listing_retries_browse_url_and_downloads_from_repository(monkeypatch, tmp_path):
+    base = "https://nexus.example/repository/vyper"
+    asset = _os_asset("0.4.0")
+    download_url = install._join_url(base, "v0.4.0", asset)
+    listings = {
+        f"{base}/": 404,
+        "https://nexus.example/service/rest/repository/browse/vyper/": _html_links(
+            "../", "v0.4.0/", "README.txt"
+        ),
+        f"{base}/v0.4.0/": 404,
+        "https://nexus.example/service/rest/repository/browse/vyper/v0.4.0/": _html_links(
+            "../", asset, _other_os_asset("0.4.0")
+        ),
+    }
+    requested = []
+    monkeypatch.setattr(
+        install.SESSION,
+        "get",
+        _mirror_get_factory(listings, {download_url: b"nexus3-binary"}, requested),
+    )
+
+    versions = install.get_installable_vyper_versions(artifact_base_url=base)
+    assert versions == [Version("0.4.0")]
+
+    install.install_vyper(
+        "0.4.0",
+        vvm_binary_path=tmp_path,
+        validate=False,
+        artifact_base_url=base,
+    )
+
+    urls = [url for url, _headers in requested]
+    assert f"{base}/" in urls
+    assert "https://nexus.example/service/rest/repository/browse/vyper/" in urls
+    assert f"{base}/v0.4.0/" in urls
+    assert "https://nexus.example/service/rest/repository/browse/vyper/v0.4.0/" in urls
+    assert download_url in urls
+    assert _binary_path(tmp_path, "0.4.0").read_bytes() == b"nexus3-binary"
+
+
+def test_nexus3_browse_retry_honors_context_path(monkeypatch, tmp_path):
+    base = "https://nexus.example/nexus/repository/vyper"
+    asset = _os_asset("0.4.0")
+    download_url = install._join_url(base, "v0.4.0", asset)
+    listings = {
+        f"{base}/": 404,
+        "https://nexus.example/nexus/service/rest/repository/browse/vyper/": _html_links("v0.4.0/"),
+        f"{base}/v0.4.0/": 404,
+        "https://nexus.example/nexus/service/rest/repository/browse/vyper/v0.4.0/": _html_links(
+            asset
+        ),
+    }
+    requested = []
+    monkeypatch.setattr(
+        install.SESSION,
+        "get",
+        _mirror_get_factory(listings, {download_url: b"context-binary"}, requested),
+    )
+
+    install.install_vyper(
+        "0.4.0",
+        vvm_binary_path=tmp_path,
+        validate=False,
+        artifact_base_url=base,
+    )
+
+    urls = [url for url, _headers in requested]
+    assert "https://nexus.example/nexus/service/rest/repository/browse/vyper/v0.4.0/" in urls
+    assert download_url in urls
+    assert _binary_path(tmp_path, "0.4.0").read_bytes() == b"context-binary"
+
+
+def test_nexus3_listing_error_when_repository_and_browse_fail(monkeypatch, tmp_path):
+    base = "https://nexus.example/repository/vyper"
+    listings = {
+        f"{base}/": 404,
+        "https://nexus.example/service/rest/repository/browse/vyper/": 404,
+        f"{base}/v0.4.0/": 404,
+        "https://nexus.example/service/rest/repository/browse/vyper/v0.4.0/": 403,
+    }
+    requested = []
+    monkeypatch.setattr(install.SESSION, "get", _mirror_get_factory(listings, {}, requested))
+
+    with pytest.raises(VyperInstallationError, match="browsable HTML directory index") as excinfo:
+        install.install_vyper(
+            "0.4.0",
+            vvm_binary_path=tmp_path,
+            validate=False,
+            artifact_base_url=base,
+        )
+    assert "Nexus 3 browse URL" in str(excinfo.value)
 
 
 def test_argument_artifact_base_url_overrides_environment(monkeypatch, tmp_path):

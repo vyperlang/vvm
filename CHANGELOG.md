@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased](https://github.com/vyperlang/vvm/)
 ### Added
 - Download Vyper binaries from an alternative artifact registry via `artifact_base_url` or `VVM_ARTIFACT_BASE_URL`
+- List Nexus 3 raw repositories through the HTML browse endpoint when folder URLs return 404
 ### Changed
 - Update contact information in `CONTRIBUTING.md` ([#17](https://github.com/vyperlang/vvm/pull/17), [#18](https://github.com/vyperlang/vvm/pull/18))
 - Update dependencies. Minimum python version is now 3.8 ([#22](https://github.com/vyperlang/vvm/pull/22))

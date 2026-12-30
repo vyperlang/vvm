@@ -7,7 +7,7 @@ import warnings
 from base64 import b64encode
 from pathlib import Path
 from typing import Dict, List, Optional, Union
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from packaging.version import InvalidVersion, Version
 
@@ -54,6 +54,7 @@ _INDEX_HREF_RE = re.compile(
     re.IGNORECASE,
 )
 _IGNORED_INDEX_NAMES = {".", "..", "parent directory"}
+_NEXUS3_REPOSITORY_RE = re.compile(r"/repository/([^/]+)(/.*)?$")
 
 _default_vyper_binary = None
 _installable_vyper_versions: Dict[Optional[str], List[Version]] = {}
@@ -246,14 +247,48 @@ def _html_index_error(listing_url: str, detail: str, exact_version_hint: bool = 
     return f"{message}."
 
 
+def _nexus3_browse_url(listing_url: str) -> Optional[str]:
+    """
+    Map a Nexus 3 repository URL to its HTML browse URL.
+
+    Artifacts are downloaded from ``<host>/repository/<repo>/<path>``, but a GET
+    on a folder there typically 404s. The browsable index lives at
+    ``<host>/service/rest/repository/browse/<repo>/<path>/``. A context-path
+    prefix before ``/repository/`` is preserved.
+    """
+    parsed = urlparse(listing_url)
+    match = _NEXUS3_REPOSITORY_RE.search(parsed.path)
+    if match is None:
+        return None
+
+    repo = match.group(1)
+    rest = match.group(2) or "/"
+    if not rest.endswith("/"):
+        rest += "/"
+    prefix = parsed.path[: match.start()]
+    browse_path = f"{prefix}/service/rest/repository/browse/{repo}{rest}"
+    return urlunparse(parsed._replace(path=browse_path, query="", fragment=""))
+
+
 def _list_mirror_directory(url: str, headers: Dict) -> List[str]:
     listing_url = url if url.endswith("/") else f"{url}/"
     response = SESSION.get(listing_url, headers=headers)
-    if response.status_code != 200:
+    if response.status_code == 200:
+        return _extract_html_index_names(response.text)
+
+    browse_url = _nexus3_browse_url(listing_url)
+    if browse_url is not None:
+        browse_response = SESSION.get(browse_url, headers=headers)
+        if browse_response.status_code == 200:
+            return _extract_html_index_names(browse_response.text)
         raise ConnectionError(
-            f"Status {response.status_code} when listing Vyper artifacts from {listing_url}"
+            f"Status {response.status_code} when listing Vyper artifacts from {listing_url}; "
+            f"Nexus 3 browse URL {browse_url} returned status {browse_response.status_code}"
         )
-    return _extract_html_index_names(response.text)
+
+    raise ConnectionError(
+        f"Status {response.status_code} when listing Vyper artifacts from {listing_url}"
+    )
 
 
 def _mirror_asset_name(names: List[str]) -> Optional[str]:

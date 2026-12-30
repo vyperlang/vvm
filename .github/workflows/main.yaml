@@ -62,3 +62,34 @@ jobs:
         file: ./coverage.xml
         # for now not failing, this may be reverted once we set it up properly
         fail_ci_if_error: false
+
+  nexus3:
+    runs-on: ubuntu-latest
+    services:
+      nexus:
+        image: sonatype/nexus3
+        ports:
+          - 8081:8081
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install test dependencies
+      run: pip install -r requirements-dev.txt requests packaging
+
+    - name: Configure Nexus 3 raw repository
+      env:
+        NEXUS_CONTAINER_ID: ${{ job.services.nexus.id }}
+        NEXUS_URL: http://localhost:8081
+        REPO_NAME: vyper
+      run: bash .github/nexus3-setup.sh
+
+    - name: Run Nexus 3 mirror integration test
+      env:
+        VVM_NEXUS3_URL: http://localhost:8081/repository/vyper
+      run: python -m pytest tests/test_nexus3_integration.py --no-install -o addopts=
